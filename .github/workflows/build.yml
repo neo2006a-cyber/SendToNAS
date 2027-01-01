@@ -1,20 +1,25 @@
-name: Build SendToNAS Windows x64
-
+name: SendToNAS Windows x64
 on:
   push:
     branches: [main]
+    tags: ['v*.*.*']
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: windows-exe-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: windows-2022
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
-      - name: Checkout sources
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: Configure CMake
         run: cmake -S . -B build -G "Visual Studio 17 2022" -A x64
       - name: Build Release
@@ -24,9 +29,49 @@ jobs:
         run: |
           $exe = Get-Item build/Release/SendToNAS.exe -ErrorAction Stop
           Write-Host "SendToNAS.exe: $($exe.Length) bytes"
-      - name: Upload executable
-        uses: actions/upload-artifact@v4
+          New-Item dist -ItemType Directory
+          Copy-Item $exe.FullName dist/
+      - name: Upload Windows files
+        uses: actions/upload-artifact@v6
         with:
           name: SendToNAS-Windows-x64
-          path: build/Release/SendToNAS.exe
+          path: dist/
           if-no-files-found: error
+          retention-days: 30
+
+  release:
+    needs: build
+    # Bootstrap v1.0.0 only on the migration push from the previous main tip.
+    # All subsequent releases require a version tag.
+    if: >-
+      github.event_name == 'push' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.ref == 'refs/heads/main' && github.event.before == '16f200ba1b0eca54d534f5c9eacff78b5c3cdb35'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: SendToNAS-Windows-x64
+          path: dist
+      - name: Publish Windows release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          for f in SendToNAS.exe; do test -s "$f"; done
+          tag="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then tag=v1.0.0; fi
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
+          sha256sum SendToNAS.exe > SHA256SUMS.txt
+          title="SendToNAS $tag"
+          options=()
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then options+=(--verify-tag); fi
+          gh release create "$tag" SendToNAS.exe SHA256SUMS.txt \
+            --target "$GITHUB_SHA" --title "$title" "${options[@]}" \
+            --notes "Windows x64, Synology Download Station. Requires the Microsoft Visual C++ x64 runtime."
